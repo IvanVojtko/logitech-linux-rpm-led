@@ -9,6 +9,7 @@
 
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -22,6 +23,19 @@ BOOL fileExists(TCHAR * file) {
         FindClose(handle);
     }
     return found;
+}
+
+// Returns the part of a command line that follows the program name.
+const TCHAR * skipProgramName(const TCHAR * command_line) {
+    if (*command_line == '"') {
+        command_line++;
+        while (*command_line != '\0' && *command_line != '"') command_line++;
+        if (*command_line == '"') command_line++;
+    } else {
+        while (*command_line != '\0' && *command_line != ' ' && *command_line != '\t') command_line++;
+    }
+    while (*command_line == ' ' || *command_line == '\t') command_line++;
+    return command_line;
 }
 
 BOOL done = FALSE;
@@ -83,13 +97,26 @@ int main(int argc, char** argv) {
         }
     }
 
-    for(int i = 1; i < argc && strlen(ARGS) + strlen(argv[i]) < 254; i++) {
-        _tcscat(ARGS, " ");
-        _tcscat(ARGS, argv[i]);
+    // Hand the game the arguments exactly as they were received. Joining argv
+    // again would lose the quotes around any argument containing a space, and
+    // a fixed buffer would drop whatever did not fit.
+    const TCHAR* forwarded_args = skipProgramName(GetCommandLine());
+    TCHAR* command_line = malloc(strlen(ARGS) + strlen(forwarded_args) + 4);
+    if (command_line == NULL) {
+        printf("Out of memory, the game will not be launched.\n");
+        return 1;
+    }
+    strcpy(command_line, "\"");
+    strcat(command_line, ARGS);
+    strcat(command_line, "\"");
+    if (forwarded_args[0] != '\0') {
+        strcat(command_line, " ");
+        strcat(command_line, forwarded_args);
     }
 
     int n_mappings = 3;
     int initialized_mappings = 0;
+    int exit_code = 0;
     const TCHAR* mappings[] = {
         TEXT("acpmf_physics"),
         TEXT("acpmf_graphics"),
@@ -102,61 +129,77 @@ int main(int argc, char** argv) {
     BOOL exe_found = fileExists(EXE_PATH);
     if (!exe_found) {
         printf("%s was not found! The game will not be launched.\n", EXE_PATH);
-    } else {
-        printf("Launching %s, with args {%s}\n", EXE_PATH, ARGS);
-    }
-    if (exe_found && CreateProcess(EXE_PATH, ARGS, NULL,  NULL, FALSE, 0, NULL, NULL, &si, &acr_pi) == 0) {
-        printf("Unable to start %s\n", ARGS);
-        return 1;
     }
 
+    // The mappings have to exist before the game starts: if the game got to
+    // create them first they would not be backed by the files in /dev/shm,
+    // and nothing outside of Wine could read them.
     if (chdir("/dev/shm") != 0) {
         printf("Could not change directory to /dev/shm: %s\n", strerror(errno));
-        goto wait;
+    } else {
+        for (int i=0; i < n_mappings; i++) {
+            const TCHAR *shmName = mappings[i];
+            TCHAR szName[100];
+            _stprintf(szName, TEXT("Local\\%s"), shmName);
+
+            fd[i] = CreateFile(shmName, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                    NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (fd[i] == INVALID_HANDLE_VALUE) {
+                char err[255];
+                memset(err, 0, 255);
+                FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, NULL, GetLastError(),
+                        MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), err, 254, NULL);
+                printf("Could not open %s: %s\n", shmName, err);
+
+                break;
+            }
+            maph[i] = CreateFileMapping(fd[i], NULL, PAGE_READWRITE, 0, 2048, szName);
+            if (maph[i] == NULL) {
+                char err[255];
+                memset(err, 0, 255);
+                FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, NULL, GetLastError(),
+                        MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), err, 254, NULL);
+                printf("Could not create mapping for %s:\n%s\n", szName, err);
+
+                CloseHandle(fd[i]);
+                break;
+            }
+            ++initialized_mappings;
+            printf("Bridged /dev/shm/%s to Win32 named mapping \"%s\"\n", shmName, szName);
+        }
+
+        // The game is found, and expects to be started, relative to the
+        // directory the wrapper was launched from.
+        if (!SetCurrentDirectory(current_dir_abs)) {
+            printf("Could not change directory back to %s\n", current_dir_abs);
+        }
     }
 
-    for (int i=0; i < n_mappings; i++) {
-        const TCHAR *shmName = mappings[i];
-        TCHAR szName[100];
-        _stprintf(szName, TEXT("Local\\%s"), shmName);
-
-        fd[i] = CreateFile(shmName, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE,
-                                NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (fd[i] == INVALID_HANDLE_VALUE) {
-            char err[255];
-            memset(err, 0, 255);
-            FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, NULL, GetLastError(),
-                    MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), err, 254, NULL);
-            printf("Could not open %s: %s\n", shmName, err);
-            
-            goto wait;
+    if (exe_found) {
+        printf("Launching %s, with command line {%s}\n", EXE_PATH, command_line);
+        if (CreateProcess(EXE_PATH, command_line, NULL,  NULL, FALSE, 0, NULL, NULL, &si, &acr_pi) == 0) {
+            printf("Unable to start %s\n", EXE_PATH);
+            acr_pi.dwProcessId = 0;
+            exit_code = 1;
         }
-        maph[i] = CreateFileMapping(fd[i], NULL, PAGE_READWRITE, 0, 2048, szName);
-        if (maph[i] == NULL) {
-            char err[255];
-            memset(err, 0, 255);
-            FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, NULL, GetLastError(),
-                    MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), err, 254, NULL);
-            printf("Could not create mapping for %s:\n%s\n", szName, err);
-
-            CloseHandle(fd[i]);
-            goto wait;
-        }
-        ++initialized_mappings;
-        printf("Bridged /dev/shm/%s to Win32 named mapping \"%s\"\n", shmName, szName);
     }
 
-    if (acr_pi.dwProcessId > 0)
-        printf("Done! Waiting for game to stop.\n");
-    else
-        printf("Done! Press CTRL-C to stop.\n");
+    // The files are removed by name once the game stops, see below.
+    if (initialized_mappings > 0 && chdir("/dev/shm") != 0) {
+        printf("Could not change directory to /dev/shm: %s\n", strerror(errno));
+    }
 
-wait:
-    if (acr_pi.dwProcessId > 0) {
+    if (exit_code != 0) {
+        // The game did not start, there is nothing to wait for.
+    } else if (acr_pi.dwProcessId > 0) {
+        if (initialized_mappings == n_mappings)
+            printf("Done! Waiting for game to stop.\n");
         WaitForSingleObject( acr_pi.hProcess, INFINITE );
         CloseHandle( acr_pi.hProcess );
         CloseHandle( acr_pi.hThread );
     } else {
+        if (initialized_mappings == n_mappings)
+            printf("Done! Press CTRL-C to stop.\n");
         SetConsoleCtrlHandler(CtrlHandler, TRUE);
         while(!done) {
             Sleep(1000);
@@ -168,5 +211,6 @@ wait:
         CloseHandle( fd[i] );
         DeleteFile( mappings[i] );
     }
-    return 0;
+    free(command_line);
+    return exit_code;
 }

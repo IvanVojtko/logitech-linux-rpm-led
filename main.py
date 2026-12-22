@@ -1,3 +1,4 @@
+import signal
 import sys
 import time
 import socket
@@ -54,6 +55,26 @@ MESSAGE_TAG_TELEMETRY = "telemetry"
 
 def icon_path(filename):
     return str(ICONS_DIR / filename)
+
+
+def add_unix_signal(signum, handler):
+    """Run handler on the GTK main loop when the process receives signum.
+
+    Best effort: without it the signal just ends the process the way it
+    always did, so no binding quirk here is worth failing to start over.
+    """
+    try:
+        # Newer GLib moved the Unix helpers here and deprecated the old name.
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
+        return
+    except Exception:
+        pass
+    try:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, handler)
+    except Exception as exc:
+        print(f"Could not watch for signal {signum}: {exc}")
 
 APP_CSS = """
 .rpm-window {
@@ -203,6 +224,10 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
         self.remember_last_selected_game = DEFAULT_REMEMBER_LAST_GAME
         self.last_selected_game_key = DEFAULT_LAST_SELECTED_GAME
         self.last_auto_detect_check = 0.0
+        # Start/Stop pressed by hand wins over auto-detect until the detected
+        # game changes, otherwise the next tick would undo the click.
+        self.auto_detect_overridden = False
+        self.last_detected_game_key = None
         self.settings_path = self._get_settings_path()
         self.max_rpms = {game.key: game.default_max_rpm for game in GAMES if game.needs_max_rpm}
         self.shift_light_thresholds = tuple(BaseWheel.DEFAULT_SHIFT_LIGHT_THRESHOLDS)
@@ -566,33 +591,49 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
             return GAMES[int(raw_value)].key
         return DEFAULT_LAST_SELECTED_GAME
 
+    @staticmethod
+    def _read_setting(getter, section, option, fallback):
+        """Read one value, falling back on its own when it is unusable.
+
+        A single hand-edited typo must not discard every setting after it, and
+        with them the rest of the file on the next save.
+        """
+        try:
+            return getter(section, option, fallback=fallback)
+        except (ValueError, configparser.Error) as exc:
+            print(f"Ignoring invalid setting [{section}] {option}: {exc}")
+            return fallback
+
     def _load_settings(self):
         parser = configparser.ConfigParser()
         if not self.settings_path.exists():
             return
         try:
             parser.read(self.settings_path, encoding="utf-8")
-            self.auto_detect_enabled = parser.getboolean(
-                "general", "auto_detect", fallback=False
-            )
-            self.remember_last_selected_game = parser.getboolean(
-                "general", "remember_last_game", fallback=DEFAULT_REMEMBER_LAST_GAME
-            )
-            self.last_selected_game_key = self._parse_last_selected_game(
-                parser.get("general", "last_selected_game", fallback=DEFAULT_LAST_SELECTED_GAME)
-            )
-            for game in GAMES:
-                if game.needs_max_rpm:
-                    max_rpm = parser.getint(game.key, "max_rpm", fallback=game.default_max_rpm)
-                    self.max_rpms[game.key] = max(MIN_MAX_RPM, min(max_rpm, MAX_MAX_RPM))
-            shift_thresholds_raw = parser.get(
+        except (OSError, UnicodeError, configparser.Error) as exc:
+            print(f"Failed to read settings: {exc}")
+            return
+
+        read = self._read_setting
+        self.auto_detect_enabled = read(parser.getboolean, "general", "auto_detect", False)
+        self.remember_last_selected_game = read(
+            parser.getboolean, "general", "remember_last_game", DEFAULT_REMEMBER_LAST_GAME
+        )
+        self.last_selected_game_key = self._parse_last_selected_game(
+            read(parser.get, "general", "last_selected_game", DEFAULT_LAST_SELECTED_GAME)
+        )
+        for game in GAMES:
+            if game.needs_max_rpm:
+                max_rpm = read(parser.getint, game.key, "max_rpm", game.default_max_rpm)
+                self.max_rpms[game.key] = max(MIN_MAX_RPM, min(max_rpm, MAX_MAX_RPM))
+        self.shift_light_thresholds = self._parse_shift_light_thresholds(
+            read(
+                parser.get,
                 "shift_lights",
                 "thresholds",
-                fallback=self._serialize_shift_light_thresholds(BaseWheel.DEFAULT_SHIFT_LIGHT_THRESHOLDS),
+                self._serialize_shift_light_thresholds(BaseWheel.DEFAULT_SHIFT_LIGHT_THRESHOLDS),
             )
-            self.shift_light_thresholds = self._parse_shift_light_thresholds(shift_thresholds_raw)
-        except Exception as exc:
-            print(f"Failed to read settings: {exc}")
+        )
 
     def _save_settings(self):
         parser = configparser.ConfigParser()
@@ -650,6 +691,8 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
     def _on_auto_detect_toggled(self, _checkbox):
         self.auto_detect_enabled = self.auto_detect_checkbox.get_active()
         self.last_auto_detect_check = 0.0
+        self.auto_detect_overridden = False
+        self.last_detected_game_key = None
         self._save_settings()
 
     def _on_remember_last_game_toggled(self, _checkbox):
@@ -927,6 +970,23 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
         self._stop_telemetry()
         return False
 
+    def release_wheel(self):
+        """Stop the session and darken the wheel without touching any widget.
+
+        Runs when the application shuts down, which is also how it ends on
+        Ctrl+C and SIGTERM: by then the window may be gone, and nothing else
+        would switch the LEDs off.
+        """
+        self.stop_event.set()
+        thread = self.thread
+        if thread and thread.is_alive():
+            thread.join(timeout=THREAD_JOIN_TIMEOUT_SECONDS)
+        if self.wheel:
+            try:
+                self.wheel.leds_rpm(0)
+            except Exception as exc:
+                print(f"Could not clear the wheel LEDs: {exc}")
+
     def _ensure_css(self):
         if WheelRPMWindow._css_loaded:
             return
@@ -978,7 +1038,16 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
             return
         self.last_auto_detect_check = now
 
-        detected_index = GAME_INDEX_BY_KEY.get(detect_running_game())
+        detected_key = detect_running_game()
+        if detected_key != self.last_detected_game_key:
+            # A game was launched or closed: that is new information, so
+            # auto-detect takes over again from whatever was chosen by hand.
+            self.last_detected_game_key = detected_key
+            self.auto_detect_overridden = False
+        if self.auto_detect_overridden:
+            return
+
+        detected_index = GAME_INDEX_BY_KEY.get(detected_key)
         if detected_index is None:
             if self.running and self.active_game is not None:
                 self._stop_telemetry()
@@ -1007,6 +1076,9 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
             self.shared_rpm_percent = 0
             self._update_rpm_preview(0)
 
+        if self.auto_detect_enabled:
+            self.auto_detect_overridden = True
+
         if not self.running:
             self._start_telemetry(self._selected_game())
         else:
@@ -1019,7 +1091,9 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
 
         udp_socket = None
         shared_memory_opened = False
+        resubscribes_when_idle = getattr(game, "RESUBSCRIBE_WHEN_IDLE", False)
         percent = 0
+        clamped_percent = 0
         last_send = 0.0
         last_packet_time = 0.0
         next_reconnect_time = 0.0
@@ -1051,6 +1125,8 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
                     self._handle_telemetry_read_failure(exc)
                     shared_memory_opened = WheelRPMWindow._close_game_shared_memory(game, shared_memory_opened)
                     next_reconnect_time = time.monotonic() + RECONNECT_DELAY_SECONDS
+                    percent = clamped_percent = 0
+                    wheel = self._show_no_telemetry(wheel)
                     continue
             # UDP packets games
             else:
@@ -1074,14 +1150,24 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
                 try:
                     data = game.read_data(udp_socket=udp_socket)
                 except socket.timeout:
+                    # The write budget below may have skipped the last packet
+                    # before the stream went quiet, and nothing else would ever
+                    # send it: the wheel would keep showing the one before.
+                    wheel = self._write_wheel_leds(wheel, clamped_percent)
                     if (time.monotonic() - last_packet_time >= RECONNECT_INACTIVITY_SECONDS):
-                        udp_socket = WheelRPMWindow._close_game_socket(game, udp_socket)
-                        next_reconnect_time = time.monotonic() + RECONNECT_DELAY_SECONDS
+                        # Paused or closed. A frozen bar is worse than a dark one.
+                        percent = clamped_percent = 0
+                        wheel = self._show_no_telemetry(wheel)
+                        if resubscribes_when_idle:
+                            udp_socket = WheelRPMWindow._close_game_socket(game, udp_socket)
+                            next_reconnect_time = time.monotonic() + RECONNECT_DELAY_SECONDS
                     continue
                 except Exception as exc:
                     self._handle_telemetry_read_failure(exc)
                     udp_socket = self._close_game_socket(game, udp_socket)
                     next_reconnect_time = time.monotonic() + RECONNECT_DELAY_SECONDS
+                    percent = clamped_percent = 0
+                    wheel = self._show_no_telemetry(wheel)
                     continue
 
             last_packet_time = time.monotonic()
@@ -1094,14 +1180,7 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
             self.shared_rpm_percent = clamped_percent
             now = time.perf_counter()
             if now - last_send >= 0.05:
-                if wheel:
-                    try:
-                        wheel.leds_rpm(clamped_percent if clamped_percent != 0 else 0)
-                    except Exception as exc:
-                        # A wheel unplugged mid-session must not take the session
-                        # with it: drop it and keep feeding the on-screen preview.
-                        self._handle_wheel_write_failure(exc)
-                        wheel = None
+                wheel = self._write_wheel_leds(wheel, clamped_percent)
                 last_send = now
             # Avoid using too much CPU for no reason
             if uses_shared_memory:
@@ -1115,6 +1194,24 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
             pass
         WheelRPMWindow._close_game_shared_memory(game, shared_memory_opened)
         WheelRPMWindow._close_game_socket(game, udp_socket)
+
+    def _write_wheel_leds(self, wheel, percent):
+        """Send percent to the wheel. Returns it, or None once it stops answering."""
+        if not wheel:
+            return None
+        try:
+            wheel.leds_rpm(percent)
+        except Exception as exc:
+            # A wheel unplugged mid-session must not take the session with it:
+            # drop it and keep feeding the on-screen preview.
+            self._handle_wheel_write_failure(exc)
+            return None
+        return wheel
+
+    def _show_no_telemetry(self, wheel):
+        """Blank the preview and the wheel together so they cannot disagree."""
+        self.shared_rpm_percent = 0
+        return self._write_wheel_leds(wheel, 0)
 
     def _handle_telemetry_connect_failure(self, game, exc):
         print(f"Telemetry connect failed: {exc}")
@@ -1195,6 +1292,7 @@ class RpmWheelApp(Adw.Application):
         super().__init__(**kwargs)
         self.win = None
         self.connect('activate', self.on_activate)
+        self.connect('shutdown', self.on_shutdown)
 
     def on_activate(self, app):
         # Launching the app again only activates this running instance. A second
@@ -1203,10 +1301,22 @@ class RpmWheelApp(Adw.Application):
             self.win.present()
             return
         self.win = WheelRPMWindow(application=app)
-        self.win.connect('destroy', self.quit)
+        # quit() takes no arguments, and the signal passes the window.
+        self.win.connect('destroy', lambda _window: self.quit())
         self.win.present()
+
+    def on_shutdown(self, _app):
+        if self.win is not None:
+            self.win.release_wheel()
+
+    def quit_on_signal(self):
+        self.quit()
+        return GLib.SOURCE_REMOVE
 
 
 if __name__ == "__main__":
     app = RpmWheelApp(application_id=APPLICATION_ID)
+    # Ctrl+C already ends in a clean quit; SIGTERM would otherwise kill the
+    # process with the LEDs still lit.
+    add_unix_signal(signal.SIGTERM, app.quit_on_signal)
     app.run(sys.argv)

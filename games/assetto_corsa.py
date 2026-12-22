@@ -20,6 +20,11 @@ RPM_PACKET_MIN_SIZE = CURRENT_RPM_POS + FLOAT32_LE.size
 
 
 class AssettoCorsa:
+    # The game only streams to a client that subscribed after the session
+    # started, so a quiet socket has to be closed and the handshake repeated.
+    # Sources that merely bind a port keep theirs open and never set this.
+    RESUBSCRIBE_WHEN_IDLE = True
+
     def __init__(self, max_rpm):
         self.ip = "127.0.0.1"
         self.port = PORT

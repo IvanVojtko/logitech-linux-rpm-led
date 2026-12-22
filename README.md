@@ -22,6 +22,7 @@ If you like my work, consider supporting me:
 - Auto-reconnect telemetry loop (recovers after game/launcher transitions)
 - Optional auto-detect mode: switches selected game profile from running Steam game/process
 - In auto-detect mode, telemetry stops automatically when no supported game is running
+- Start/Stop still works in auto-detect mode: what you choose by hand holds until a game is launched or closed
 - Max RPM are persisted in `~/.config/logitech-rpm-indicator/settings.ini`
 - Optional "Remember last selected game" restores the dropdown selection on app launch
 - Shift-light RPM thresholds are user-configurable in UI and persisted in settings

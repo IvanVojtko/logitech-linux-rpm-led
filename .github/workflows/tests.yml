@@ -1,0 +1,40 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: Unit tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # The distribution's Python and bindings, not a virtualenv: tests that
+      # need GTK skip themselves when PyGObject is missing, and a suite that
+      # is mostly skipped would still report success.
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pytest python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 desktop-file-utils xvfb
+
+      - name: Check sources and desktop assets
+        run: make check
+
+      - name: Run tests
+        # Naming the shell turns on pipefail, so tee cannot hide a failing run.
+        shell: bash
+        run: |
+          # Building GTK widgets without a display crashes the interpreter.
+          xvfb-run -a python3 -m pytest -ra | tee pytest.log
+          if grep -q "bindings are not available" pytest.log; then
+            echo "GTK tests were skipped, the test dependencies are incomplete." >&2
+            exit 1
+          fi
