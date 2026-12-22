@@ -711,7 +711,9 @@ class WheelRPMWindow(Gtk.ApplicationWindow):
     def _update_wheel_status(self):
         if self.wheel:
             self.wheel_status_icon.set_from_icon_name("emblem-ok-symbolic")
-            self.wheel_status_text.set_text("Detected")
+            # Only set by the routes other than a plain HID handle.
+            connection = getattr(self.wheel, "CONNECTION_LABEL", None)
+            self.wheel_status_text.set_text(f"Detected ({connection})" if connection else "Detected")
             return
         self.wheel_status_icon.set_from_icon_name("dialog-warning-symbolic")
         self.wheel_status_text.set_text("Not detected (preview only)")
