@@ -387,6 +387,30 @@ your virtual environment, or install `python3-hid` from your distribution.
 
 ### Permission errors (Linux device access)
 
+The app can reach the rev lights in two ways and needs permission for only one of them.
+It tries the kernel driver first and falls back to hidraw.
+
+#### Through the kernel driver (new-lg4ff, Oversteer, ffbtools)
+
+The `hid-lg4ff` driver, both the one in the kernel and
+[new-lg4ff](https://github.com/berarma/new-lg4ff), exposes the rev lights of the G27, G29 and
+G923 (PlayStation) as `/sys/class/leds/<device>::RPM1` to `::RPM5`. When those files are
+writable the app uses them, needs no hidraw access, and the **Wheel** status reads
+`Detected (kernel driver)`.
+
+The `SUBSYSTEM=="hid"` udev rules that come with
+[Oversteer](https://github.com/berarma/oversteer/tree/master/data/udev) already make them
+writable, so with those installed there is nothing else to set up. Check with:
+
+```bash
+ls -l /sys/class/leds/*::RPM*/brightness
+```
+
+> If new-lg4ff's `ffb_leds` option is on, the driver uses the lights to show force feedback
+> levels and ignores what the app writes.
+
+#### Directly through hidraw
+
 If you see a `PermissionError` when accessing the wheel device, you may need udev permissions.
 A common approach is adding a udev rule for Logitech devices (vendor `046d`).
 
@@ -407,6 +431,10 @@ sudo udevadm trigger
 ```
 
 > If you prefer stricter permissions than `0666`, use a dedicated group and set `GROUP="..."` instead.
+
+> This rule and the `SUBSYSTEM=="hid"` rules of Oversteer do not conflict. Keep them in
+> separate files instead of changing `SUBSYSTEM` in an existing one, which takes away the
+> permissions that Oversteer and ffbtools rely on.
 
 ---
 
